@@ -355,8 +355,8 @@ app.get("/payloads/publisher/:address", (req, res) => {
   }
 });
 
-app.listen(config.port, () => {
-  console.log(`Byte Discovery API running on port ${config.port}`);
+app.listen(config.port, config.host, () => {
+  console.log(`Byte Discovery API running on ${config.host}:${config.port}`);
   console.log(`  /discover          — Browse all feeds`);
   console.log(`  /discover/search   — Search feeds`);
   console.log(`  /discover/:topic   — Get feed by topic`);

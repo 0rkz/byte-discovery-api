@@ -37,6 +37,7 @@ function envMs(name: string, fallback: number, floor: number): number {
 /** Runtime configuration loaded from environment variables with sensible defaults. */
 export const config = {
   port: parseInt(process.env.PORT || "3500", 10),
+  host: process.env.HOST || "127.0.0.1",
   rpcUrl: process.env.RPC_URL || "https://sepolia-rollup.arbitrum.io/rpc",
 
   // Public-facing URLs surfaced in /.well-known/byte-protocol.json + /discover.
