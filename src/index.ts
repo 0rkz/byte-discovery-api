@@ -7,7 +7,7 @@
  * @see /.well-known/byte-protocol.json for the standard discovery file.
  */
 
-import express from "express";
+import express, { type NextFunction, type Request, type Response } from "express";
 import cors from "cors";
 import fs from "fs";
 import path from "path";
@@ -22,8 +22,21 @@ const PAYLOAD_ARCHIVE_DIR =
   process.env.PAYLOAD_ARCHIVE_DIR || "../data-feeds/archive";
 
 const app = express();
+// Request-body limit, stated explicitly: 100 KiB = 102400 bytes, body-parser's own default,
+// so behaviour is unchanged. The 413 reply below states this limit.
+const BODY_LIMIT_BYTES = 100 * 1024;
 app.use(cors());
-app.use(express.json());
+// Every error the JSON body reader passes on is marked here, at its source, so the final error
+// handler can tell a body fault from any other error. A body that claims a compression it does not
+// have (Content-Encoding gzip/deflate) fails with status 400 and no err.type.
+const bodyErrors = new WeakSet<object>();
+const jsonBody = express.json({ limit: BODY_LIMIT_BYTES });
+app.use((req: Request, res: Response, next: NextFunction) =>
+  jsonBody(req, res, (err?: unknown) => {
+    if (typeof err === "object" && err !== null) bodyErrors.add(err);
+    next(err);
+  }),
+);
 
 // ─── defensive headers (security audit: api.payperbyte.io had no HSTS) ──
 // Same values the gateway emits via helmet: 1y HSTS incl. subdomains.
@@ -352,6 +365,63 @@ app.get("/payloads/publisher/:address", (req, res) => {
   } catch (err) {
     console.error("Publisher payloads error:", err);
     res.status(500).json({ error: "Failed to list publisher payloads" });
+  }
+});
+
+// Final error handler, registered after every route. Express's default handler answers with an
+// HTML page that can carry a stack trace and file paths. This one answers with a fixed JSON body
+// and never puts err.message, err.body, err.expose or the stack in a reply. The parse, size and
+// encoding rows are picked by body-parser's err.type; the other-4xx row by the error coming from
+// the body reader. Anything else is an opaque 500.
+// (Express 4 does not route rejected async handlers here; each route keeps its own try/catch.)
+const oneLine = (v: unknown): string => {
+  try {
+    return String(v).replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, " ").slice(0, 300);
+  } catch {
+    return "(unprintable)";
+  }
+};
+app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
+  // A reply already started: let Express close the connection; no second body.
+  if (res.headersSent) return next(err);
+  const e = (typeof err === "object" && err !== null ? err : {}) as {
+    type?: unknown;
+    status?: unknown;
+    statusCode?: unknown;
+    message?: unknown;
+  };
+  const status = e.status !== undefined ? e.status : e.statusCode;
+  if (e.type === "entity.parse.failed") {
+    res.status(400).json({ error: "invalid_json", detail: "Request body is not valid JSON." });
+  } else if (e.type === "entity.too.large") {
+    res.status(413).json({
+      error: "payload_too_large",
+      detail: `Request body exceeds the ${BODY_LIMIT_BYTES / 1024} KB limit.`,
+    });
+  } else if (e.type === "encoding.unsupported" || e.type === "charset.unsupported") {
+    res.status(415).json({
+      error: "unsupported_encoding",
+      detail: "Request body encoding or charset is not supported.",
+    });
+  } else if (
+    bodyErrors.has(e) &&
+    typeof status === "number" &&
+    Number.isInteger(status) &&
+    status >= 400 &&
+    status <= 499
+  ) {
+    // Any other error from the body reader (request.aborted, request.size.invalid, a corrupt
+    // compressed body, ...) with a 4xx status: that status.
+    res.status(status).json({ error: "bad_request", detail: "Request body could not be read." });
+  } else if (err instanceof URIError && e.status === 400 && e.type === undefined) {
+    // A route parameter with a malformed percent-escape: Express 4's decode_param sets status
+    // 400 and puts the raw value in err.message. A client fault, so 400, and not logged.
+    res.status(400).json({ error: "bad_request", detail: "Request is malformed." });
+  } else {
+    // Only 500s are logged: one bounded line (control characters and U+2028/U+2029 become
+    // spaces, at most 300 chars), never err.body (the raw request bytes).
+    console.error(`HTTP error handler: unexpected error: ${oneLine(e.message)}`);
+    res.status(500).json({ error: "internal_error" });
   }
 });
 
